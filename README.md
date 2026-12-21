@@ -25,3 +25,7 @@ The default server is Syncplay's public one. To use your own, run a [Syncplay se
 ## Build
 
 Run `build.cmd` on 64-bit Windows 10 or 11. It uses the C# compiler that ships with Windows, runs the tests, and puts the app in `bin`.
+
+## License
+
+[MIT](LICENSE)
