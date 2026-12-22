@@ -15,7 +15,7 @@ public class MpcPlayer : NativeWindow, IPlayer
     const uint Connect = 0x50000000, LoadState = 0x50000001, PlayMode = 0x50000002, NowPlaying = 0x50000003,
         CurrentPosition = 0x50000007, NotifySeek = 0x50000008, EndOfStream = 0x50000009, Disconnect = 0x5000000B,
         Play = 0xA0000004, Pause = 0xA0000005, SetPosition = 0xA0002000, GetCurrentPosition = 0xA0003004,
-        SetRate = 0xA0004008, OsdMessage = 0xA0005000;
+        SetRate = 0xA0004008, OsdMessage = 0xA0005000, OpenFileCommand = 0xA0000000;
 
     [StructLayout(LayoutKind.Sequential)]
     struct CopyData { public UIntPtr Command; public int Size; public IntPtr Data; }
@@ -31,6 +31,8 @@ public class MpcPlayer : NativeWindow, IPlayer
     static extern IntPtr SendMessageTimeout(IntPtr window, int message, IntPtr sender, ref CopyData data, int flags, int timeout, out IntPtr result);
     [DllImport("user32.dll")]
     static extern bool IsWindow(IntPtr window);
+    [DllImport("user32.dll")]
+    static extern bool SetForegroundWindow(IntPtr window);
 
     IntPtr mpc;
     double position;
@@ -38,6 +40,8 @@ public class MpcPlayer : NativeWindow, IPlayer
     public bool HasFile { get; private set; }
     public bool Paused { get; private set; }
     public double Duration { get; private set; }
+    public string CurrentTitle { get; private set; }
+    public bool ShowOsd { get; set; }
     public bool Running { get { return IsWindow(mpc); } }
 
     public event Action FileOpened = delegate { }, FileClosed = delegate { }, PlayStateChanged = delegate { },
@@ -46,6 +50,8 @@ public class MpcPlayer : NativeWindow, IPlayer
 
     public MpcPlayer()
     {
+        ShowOsd = true;
+        CurrentTitle = "";
         CreateHandle(new CreateParams());
     }
 
@@ -76,10 +82,14 @@ public class MpcPlayer : NativeWindow, IPlayer
     public void SetPaused(bool paused) { Send(paused ? Pause : Play, ""); }
     public void Seek(double seconds) { Send(SetPosition, seconds.ToString("F3", CultureInfo.InvariantCulture)); }
     public void SetSpeed(double rate) { Send(SetRate, rate.ToString(CultureInfo.InvariantCulture)); }
+    public void OpenFile(string path) { if (Running && !string.IsNullOrEmpty(path)) Send(OpenFileCommand, path); }
+    public void FocusWindow() { if (Running) SetForegroundWindow(mpc); }
 
     public void ShowMessage(string text)
     {
-        var osd = new OsdData { Corner = 1, Milliseconds = 3000, Text = text };
+        if (!ShowOsd || !Running || string.IsNullOrEmpty(text)) return;
+        string clipped = text.Length > 120 ? text.Substring(0, 120) : text;
+        var osd = new OsdData { Corner = 1, Milliseconds = 3000, Text = clipped };
         int size = Marshal.SizeOf(osd);
         var memory = Marshal.AllocHGlobal(size);
         try
@@ -126,7 +136,15 @@ public class MpcPlayer : NativeWindow, IPlayer
                 if (text != "2") CloseFile();
                 break;
             case NowPlaying:   // title|author|description|path|duration, sent again when track details change
-                Duration = Number(text.Substring(text.LastIndexOf('|') + 1));
+                string[] parts = text.Split('|');
+                Duration = Number(parts.Length > 0 ? parts[parts.Length - 1] : "");
+                string title = parts.Length > 0 ? parts[0].Trim() : "";
+                if (string.IsNullOrEmpty(title) && parts.Length >= 4 && !string.IsNullOrEmpty(parts[3]))
+                {
+                    try { title = Path.GetFileNameWithoutExtension(parts[3]); }
+                    catch { title = ""; }
+                }
+                CurrentTitle = title;
                 if (HasFile) break;
                 HasFile = true;
                 FileOpened();
@@ -157,6 +175,7 @@ public class MpcPlayer : NativeWindow, IPlayer
     {
         if (!HasFile) return;
         HasFile = false;
+        CurrentTitle = "";
         FileClosed();
     }
 

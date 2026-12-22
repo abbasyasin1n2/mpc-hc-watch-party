@@ -158,6 +158,32 @@ static class PartyTests
         party.Receive(D("State", D("playstate", D("position", "x", "paused", "yes")), "Set", D("user", D("bob", null)), "Hello", null));
         try { party.Receive(D("Error", D("message", "no"))); Check(false, "server errors surface"); }
         catch (PartyException) { }
+
+        // Chat send & receive (both dictionary and plain string payloads).
+        Join(samWatching: true);
+        string chatWho = "", chatMsg = "";
+        party.ChatReceived += (w, m) => { chatWho = w; chatMsg = m; };
+        party.SendChat("  hello movie night  ");
+        Check("hello movie night".Equals(sent.Last()["Chat"]), "chat message is sent trimmed");
+        party.Receive(D("Chat", D("username", "sam", "message", "popcorn ready")));
+        Check(chatWho == "sam" && chatMsg == "popcorn ready", "dict chat message is received");
+        party.Receive(D("Chat", "system note"));
+        Check(chatWho == "Party" && chatMsg == "system note", "string chat message is received");
+
+        // Readiness toggle & incoming user readiness updates.
+        var activities = new List<string>();
+        party.Activity += (k, t) => activities.Add(k + ":" + t);
+        party.SetReady(true);
+        var setBody = (Dictionary<string, object>)sent.Last(m => m.ContainsKey("Set"))["Set"];
+        var readyBody = (Dictionary<string, object>)setBody["ready"];
+        Check(true.Equals(readyBody["isReady"]) && party.IsReady && party.MemberReady["me"] == true, "ready state is sent and stored");
+        party.Receive(D("Set", D("user", D("sam", D("isReady", true)))));
+        Check(party.MemberReady["sam"] == true && activities.Any(a => a.Contains("sam is ready")), "friend ready state updates and logs activity");
+
+        // RTT history recorded for sparkline.
+        party.Receive(D("State", D("ping", D("clientLatencyCalculation", time - 0.12))));
+        Check(party.RttHistory.Count >= 1 && party.RttHistory.Last() > 100, "RTT history captures latency sample");
+
         Console.WriteLine("All party tests passed.");
     }
 }

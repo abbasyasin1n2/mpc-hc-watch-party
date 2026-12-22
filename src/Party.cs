@@ -37,10 +37,26 @@ public class Party
 
     /// Everyone in the party, with the length of the file they have open (null: none).
     public readonly SortedDictionary<string, double?> Members = new SortedDictionary<string, double?>();
+    /// Readiness state per member (null: unknown / server disabled).
+    public readonly Dictionary<string, bool?> MemberReady = new Dictionary<string, bool?>();
+    /// Recent smoothed RTT latency samples (milliseconds) for sparkline diagnostics.
+    public readonly List<double> RttHistory = new List<double>();
     public string Name { get; private set; }
+    public string Room { get { return room; } }
+    public bool Connected { get { return connected; } }
+    public bool Synced { get { return synced; } }
+    public bool PartyPaused { get { return partyPaused; } }
+    public bool Slowed { get { return slowed; } }
+    public bool IsReady { get { return isReady; } }
+    public double Position { get { return PartyNow; } }
+    public double RttMs { get { return averageRtt * 1000.0; } }
+    public double LastDriftMs { get; private set; }
     public event Action Changed = delegate { };
+    public event Action StateUpdated = delegate { };
+    public event Action<string, string> ChatReceived = delegate { };
+    public event Action<string, string> Activity = delegate { };
 
-    bool connected, waitingForList, adoptNext, synced, slowed, ended;
+    bool connected, waitingForList, adoptNext, synced, slowed, ended, isReady;
     bool fileJustOpened, switchedFile, unsentChange, unsentSeek;
     double lastDuration;
     double partyPosition, partyUpdated;
@@ -67,21 +83,48 @@ public class Party
             { "version", "1.2.255" },     // what Syncplay clients send for old servers
             { "realversion", "1.7.6" },   // the protocol level spoken here
             { "features", new Dictionary<string, object> {
-                { "featureList", true }, { "sharedPlaylists", false }, { "chat", false }, { "readiness", false },
+                { "featureList", true }, { "sharedPlaylists", false }, { "chat", true }, { "readiness", true },
                 { "managedRooms", false }, { "persistentRooms", false }, { "uiMode", "GUI" } } } }));
+    }
+
+    public void SendChat(string text)
+    {
+        if (!connected || string.IsNullOrEmpty(text)) return;
+        string trimmed = text.Trim();
+        if (trimmed.Length == 0) return;
+        if (trimmed.Length > 400) trimmed = trimmed.Substring(0, 400);
+        send(Msg("Chat", trimmed));
+    }
+
+    public void SetReady(bool ready)
+    {
+        isReady = ready;
+        MemberReady[Name] = ready;
+        if (connected)
+            send(Msg("Set", Msg("ready", new Dictionary<string, object> {
+                { "isReady", ready }, { "manuallyInitiated", true } })));
+        Activity(ready ? "sync" : "warn", ready ? "You marked yourself ready" : "You marked yourself not ready");
+        Changed();
     }
 
     public void Receive(Dictionary<string, object> message)
     {
         foreach (var part in message)
         {
+            if (part.Key == "Chat")
+            {
+                ReceiveChat(part.Value);
+                continue;
+            }
             var body = part.Value as Dictionary<string, object>;
             if (body == null) continue;
             if (part.Key == "Hello")
             {
                 connected = true;
                 Name = (string)Get(body, "username") ?? Name;
+                Activity("info", "Connected to room " + room + " as " + Name);
                 AnnounceFile();
+                if (isReady) SetReady(true);
             }
             else if (part.Key == "List") ReceiveList(body);
             else if (part.Key == "Set") ReceiveUsers(Get(body, "user") as Dictionary<string, object>);
@@ -90,14 +133,32 @@ public class Party
         }
     }
 
+    void ReceiveChat(object payload)
+    {
+        var dict = payload as Dictionary<string, object>;
+        if (dict != null)
+        {
+            string who = Get(dict, "username") as string ?? "System";
+            string text = Get(dict, "message") as string ?? "";
+            if (text.Length > 0) ChatReceived(who, text);
+            return;
+        }
+        string raw = payload as string;
+        if (!string.IsNullOrEmpty(raw))
+            ChatReceived("Party", raw);
+    }
+
     public void Disconnected()
     {
         connected = synced = adoptNext = unsentChange = unsentSeek = false;
         clientIgnoring = serverIgnoring = 0;
         rtt = averageRtt = 0;
+        LastDriftMs = 0;
         Members.Clear();
+        MemberReady.Clear();
         NormalSpeed();
         Changed();
+        StateUpdated();
     }
 
     // ---- what happens in the player ----
@@ -107,14 +168,17 @@ public class Party
         fileJustOpened = true;
         switchedFile = lastDuration > 0;
         ended = synced = false;
+        Activity("file", "Loaded local video (" + FormatTime(player.Duration) + ")");
         AnnounceFile();
     }
 
     public void FileClosed()
     {
         synced = adoptNext = ended = slowed = false;
+        LastDriftMs = 0;
         if (connected) send(Msg("Set", Msg("file", null)));
         if (connected) Members[Name] = null;
+        Activity("file", "Closed video");
         Changed();
     }
 
@@ -154,9 +218,16 @@ public class Party
     void ReceiveList(Dictionary<string, object> rooms)
     {
         Members.Clear();
+        MemberReady.Clear();
         var users = Get(rooms, room) as Dictionary<string, object>;
         if (users != null)
-            foreach (var user in users) Members[user.Key] = FileLength(user.Value as Dictionary<string, object>);
+            foreach (var user in users)
+            {
+                var info = user.Value as Dictionary<string, object>;
+                Members[user.Key] = FileLength(info);
+                if (info != null && info.ContainsKey("isReady"))
+                    MemberReady[user.Key] = info["isReady"] as bool?;
+            }
         if (waitingForList && player.HasFile) StartSync();
         waitingForList = false;
         Changed();
@@ -172,9 +243,26 @@ public class Party
             var userRoom = Get(info, "room") as Dictionary<string, object>;
             var what = Get(info, "event") as Dictionary<string, object>;
             if ((what != null && what.ContainsKey("left")) || (userRoom != null && !room.Equals(Get(userRoom, "name"))))
-                Members.Remove(user.Key);
-            else if (info.ContainsKey("file") || !Members.ContainsKey(user.Key))
-                Members[user.Key] = FileLength(info);
+            {
+                if (Members.Remove(user.Key))
+                    Activity("leave", user.Key + " left the party");
+                MemberReady.Remove(user.Key);
+            }
+            else
+            {
+                bool isNew = !Members.ContainsKey(user.Key);
+                if (info.ContainsKey("file") || isNew)
+                    Members[user.Key] = FileLength(info);
+                if (info.ContainsKey("isReady"))
+                {
+                    bool? r = info["isReady"] as bool?;
+                    MemberReady[user.Key] = r;
+                    if (!isNew && r.HasValue && user.Key != Name)
+                        Activity("sync", user.Key + (r.Value ? " is ready" : " is not ready"));
+                }
+                if (isNew && user.Key != Name)
+                    Activity("join", user.Key + " joined the party");
+            }
         }
         Changed();
     }
@@ -210,6 +298,8 @@ public class Party
             {
                 rtt = Math.Max(0, clock() - sent);
                 averageRtt = averageRtt == 0 ? rtt : averageRtt * 0.85 + rtt * 0.15;
+                RttHistory.Add(averageRtt * 1000.0);
+                if (RttHistory.Count > 40) RttHistory.RemoveAt(0);
             }
         }
 
@@ -234,6 +324,7 @@ public class Party
         if (clientIgnoring == 0 && play != null && Get(play, "paused") is bool)
             Follow(Number(Get(play, "position")), (bool)play["paused"], true.Equals(Get(play, "doSeek")), Get(play, "setBy") as string);
         SendState(false, echo);
+        StateUpdated();
     }
 
     void Follow(double position, bool paused, bool seek, string by)
@@ -252,6 +343,7 @@ public class Party
         ended = false;
 
         double ahead = player.GetPosition() - position;
+        LastDriftMs = ahead * 1000.0;
         if (clientIgnoring != 0) return;   // the user acted while the player was answering
         bool mine = by == Name;
         bool toggle = player.Paused != paused;
@@ -263,12 +355,21 @@ public class Party
         {
             slowed = true;
             player.SetSpeed(SlowRate);
+            Activity("sync", "Slowing to 0.95x to catch sync");
         }
         else if (slowed && ahead < CaughtUp) NormalSpeed();
 
         if (by == null || mine) return;
-        if (seek) player.ShowMessage(by + " is at " + FormatTime(position));
-        else if (toggle) player.ShowMessage(by + (paused ? " paused" : " resumed"));
+        if (seek)
+        {
+            player.ShowMessage(by + " is at " + FormatTime(position));
+            Activity("seek", by + " jumped to " + FormatTime(position));
+        }
+        else if (toggle)
+        {
+            player.ShowMessage(by + (paused ? " paused" : " resumed"));
+            Activity(paused ? "pause" : "play", by + (paused ? " paused playback" : " resumed playback"));
+        }
     }
 
     void SendChange(bool seek, object echo = null)
